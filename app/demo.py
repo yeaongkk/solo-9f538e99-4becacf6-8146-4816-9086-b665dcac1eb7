@@ -19,7 +19,13 @@ class Demo:
     def __init__(self, config: Config):
         self.config = config
         self.lock = threading.RLock()
-        self.reader = ClusterReader(config.addresses(), connect_timeout=config.connect_timeout_s)
+        self.reader = ClusterReader(
+            config.addresses(),
+            connect_timeout=config.connect_timeout_s,
+            rediscover_delay_s=config.rediscover_delay_s,
+            rediscover_total_timeout_s=config.rediscover_total_timeout_s,
+            rediscover_node_timeout_s=config.rediscover_node_timeout_s,
+        )
         self.copied: set[str] = set()
         self.slot_state = "stable"  # stable | moving | committed
         self.last_migration_error: str | None = None

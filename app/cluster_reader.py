@@ -3,12 +3,20 @@
 The client never uses redis-py's cluster class: the point is to show the redirect
 handling on the wire and to follow an *ASK* by sending `ASKING` and the original
 `GET` back to back on the same target connection, without touching the slot map.
+
+It also survives a master **changing address without changing node id**: when the
+cached address of a slot owner refuses connections, the client asks the still
+reachable cluster nodes (via `CLUSTER NODES`) where that node id now lives,
+verifies the answer on the wire and re-reads on the remaining deadline. The
+re-discovery is shared: concurrent reads hitting the same dead address join one
+in-flight lookup instead of each starting their own.
 """
 
 from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from .resp import (
@@ -64,18 +72,56 @@ class GetResult:
         }
 
 
+@dataclass
+class _Rediscovery:
+    """One in-flight 'where did node id X move to?' lookup, shared by all reads."""
+
+    node_id: str
+    old_addr: tuple[str, int]
+    deadline: float
+    event: threading.Event = field(default_factory=threading.Event)
+    new_addr: tuple[str, int] | None = None
+    error: str | None = None
+
+
 class ClusterReader:
-    def __init__(self, seed_nodes: list[tuple[str, int]], connect_timeout: float = 2.0):
+    def __init__(
+        self,
+        seed_nodes: list[tuple[str, int]],
+        connect_timeout: float = 2.0,
+        rediscover_delay_s: float = 0.0,
+        rediscover_total_timeout_s: float = 4.0,
+        rediscover_node_timeout_s: float = 0.5,
+    ):
         if not seed_nodes:
             raise ValueError("at least one seed node is required")
         self.seed_nodes = list(seed_nodes)
         self.connect_timeout = connect_timeout
+        # Re-discovery tuning. The delay is a test/demo knob that simulates slow
+        # topology discovery so read deadlines of different lengths can be
+        # exercised deterministically.
+        self.rediscover_delay_s = max(0.0, rediscover_delay_s)
+        self.rediscover_total_timeout_s = rediscover_total_timeout_s
+        self.rediscover_node_timeout_s = rediscover_node_timeout_s
         self.slot_map = SlotMap()
+        # node id -> current known address
         self.addrs: dict[str, tuple[str, int]] = {}
         # Maps an address (host:port, possibly a container IP reported by
         # CLUSTER SLOTS) to the node id we know it by.
         self.id_by_addr: dict[tuple[str, int], str] = {}
         self._topology_lock = threading.Lock()
+        # node id -> shared in-flight re-discovery
+        self._rediscoveries: dict[str, _Rediscovery] = {}
+        self._rediscover_lock = threading.Lock()
+        # Diagnostics: total lookups started (concurrent reads of the same dead
+        # address must add at most one per relocation wave) and current waiters.
+        self.rediscover_started = 0
+        # Lookups run off the reader threads: a read whose own deadline expires
+        # while waiting must still be able to return immediately even though the
+        # shared lookup keeps running for reads with longer deadlines.
+        self._resolver_pool = ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="rediscover"
+        )
         self.refresh_from_cluster()
 
     # -- topology ----------------------------------------------------------
@@ -143,7 +189,157 @@ class ClusterReader:
         return self.slot_map.owner(slot)
 
     def address_of(self, node_id: str) -> tuple[str, int] | None:
-        return self.addrs.get(node_id)
+        with self._topology_lock:
+            return self.addrs.get(node_id)
+
+    # -- node re-discovery after an address change -------------------------
+    def _remember_address(self, node_id: str, new_addr: tuple[str, int]) -> None:
+        """Cache the new address of a node id and drop its stale address key."""
+        with self._topology_lock:
+            old = self.addrs.get(node_id)
+            self.addrs[node_id] = new_addr
+            self.id_by_addr[new_addr] = node_id
+            if old is not None and old != new_addr:
+                self.id_by_addr.pop(old, None)
+
+    @staticmethod
+    def _parse_cluster_nodes(reply: object, node_id: str) -> tuple[str, int] | None:
+        """Pull host:port for node_id out of a CLUSTER NODES text reply."""
+        if isinstance(reply, bytes):
+            text = reply.decode("utf-8", "replace")
+        elif isinstance(reply, str):
+            text = reply
+        else:
+            return None
+        for line in text.splitlines():
+            fields = line.split()
+            if len(fields) < 2 or fields[0] != node_id:
+                continue
+            host_port = fields[1].split("@", 1)[0]
+            host, sep, port = host_port.rpartition(":")
+            if not sep:
+                return None
+            try:
+                return host, int(port)
+            except ValueError:
+                return None
+        return None
+
+    def _ask_seed_for_node(
+        self, seed: tuple[str, int], node_id: str, deadline: float
+    ) -> tuple[str, int] | None:
+        """Ask one reachable node where node_id lives; None means 'not here'."""
+        conn = NodeConnection(seed[0], seed[1], deadline)
+        try:
+            return self._parse_cluster_nodes(conn.command("CLUSTER", "NODES"), node_id)
+        finally:
+            conn.close()
+
+    def _verify_identity(
+        self, addr: tuple[str, int], node_id: str, deadline: float
+    ) -> bool:
+        """Confirm the candidate really serves the node id we are chasing."""
+        conn = NodeConnection(addr[0], addr[1], deadline)
+        try:
+            reply = conn.command("CLUSTER", "MYID")
+        except (OSError, ProtocolError, ReadTimedOut):
+            return False
+        finally:
+            conn.close()
+        return isinstance(reply, bytes) and reply.decode() == node_id
+
+    def _run_rediscovery(self, lookup: _Rediscovery) -> None:
+        """Walk the reachable seeds until node_id's new address is confirmed."""
+        try:
+            if self.rediscover_delay_s:
+                # Demo/test knob: emulate slow topology discovery. The wait is
+                # bounded by the lookup's own budget so it cannot stall forever.
+                remaining = lookup.deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(self.rediscover_delay_s, remaining))
+            last_error = "no reachable cluster node knew the new address"
+            for seed in self.seed_nodes:
+                if time.monotonic() >= lookup.deadline:
+                    break
+                per_node_deadline = min(
+                    lookup.deadline,
+                    time.monotonic() + self.rediscover_node_timeout_s,
+                )
+                try:
+                    candidate = self._ask_seed_for_node(seed, lookup.node_id, per_node_deadline)
+                except (OSError, ProtocolError, ReadTimedOut) as exc:
+                    # This seed is unreachable or slow; keep asking the others.
+                    last_error = f"seed {seed[0]}:{seed[1]} unreachable: {exc}"
+                    continue
+                if candidate is None or candidate == lookup.old_addr:
+                    # Seed has not learned the move yet (or only remembers the
+                    # dead address); another node may already know better.
+                    continue
+                if time.monotonic() >= lookup.deadline:
+                    break
+                verify_deadline = min(
+                    lookup.deadline,
+                    time.monotonic() + self.rediscover_node_timeout_s,
+                )
+                if not self._verify_identity(candidate, lookup.node_id, verify_deadline):
+                    last_error = (
+                        f"candidate {candidate[0]}:{candidate[1]} is not "
+                        f"node {lookup.node_id}"
+                    )
+                    continue
+                self._remember_address(lookup.node_id, candidate)
+                lookup.new_addr = candidate
+                return
+            lookup.error = last_error
+        finally:
+            with self._rediscover_lock:
+                self._rediscoveries.pop(lookup.node_id, None)
+            lookup.event.set()
+
+    def rediscover_node(
+        self, node_id: str, old_addr: tuple[str, int], deadline: float
+    ) -> tuple[str, int]:
+        """Return the current address of node_id, sharing concurrent lookups.
+
+        The caller's own ``deadline`` bounds how long *this call* waits. The
+        underlying lookup runs on a resolver thread with its own budget, so a
+        short-deadline read timing out here does not cancel work that a
+        long-deadline read is still waiting on.
+        """
+        now = time.monotonic()
+        if deadline <= now:
+            raise ReadTimedOut()
+        with self._rediscover_lock:
+            existing = self._rediscoveries.get(node_id)
+            if existing is not None and not existing.event.is_set():
+                lookup = existing
+                # The shared lookup must live long enough for the longest
+                # waiter that joins before it finishes, capped by the lookup's
+                # own total budget.
+                lookup.deadline = max(
+                    lookup.deadline,
+                    min(deadline, now + self.rediscover_total_timeout_s),
+                )
+            else:
+                lookup = _Rediscovery(
+                    node_id=node_id,
+                    old_addr=old_addr,
+                    deadline=min(deadline, now + self.rediscover_total_timeout_s),
+                )
+                self._rediscoveries[node_id] = lookup
+                self.rediscover_started += 1
+                self._resolver_pool.submit(self._run_rediscovery, lookup)
+
+        if not lookup.event.wait(timeout=max(0.0, deadline - time.monotonic())):
+            # This read's budget ran out first; the lookup itself continues for
+            # other waiters.
+            raise ReadTimedOut()
+        if lookup.new_addr is not None:
+            return lookup.new_addr
+        raise NodeError(
+            f"node {node_id} moved away from {old_addr[0]}:{old_addr[1]} and no "
+            f"reachable node could confirm a new address: {lookup.error}"
+        )
 
     # -- redirect-aware GET ------------------------------------------------
     def masked_get(self, key: str, timeout_s: float) -> GetResult:
@@ -153,6 +349,11 @@ class ClusterReader:
         hops: list[str] = []
         connections = 0
         asking = False
+        # A sane read hits at most a handful of redirects/re-discoveries. A
+        # repeating target means the topology data is inconsistent, so fail as
+        # an error instead of looping until the deadline every time.
+        seen_targets: set[tuple[str, str, int]] = set()
+        max_redirects = 8
 
         owner = self.slot_map.owner(slot)
         if owner is None:
@@ -172,28 +373,74 @@ class ClusterReader:
         try:
             while True:
                 if conn is None:
-                    conn = NodeConnection(host, port, deadline)
+                    try:
+                        conn = NodeConnection(host, port, deadline)
+                    except ReadTimedOut:
+                        raise
+                    except (OSError, ProtocolError):
+                        # The owner's cached address is dead (connection
+                        # refused/reset). Same node id, possibly new address:
+                        # re-discover through the healthy peers, share any
+                        # in-flight lookup, then re-read on the remaining budget.
+                        conn = None
+                        new_addr = self.rediscover_node(owner, (host, port), deadline)
+                        hops.append(
+                            f"REDISCOVER {host}:{port} -> {new_addr[0]}:{new_addr[1]}"
+                        )
+                        host, port = new_addr
+                        continue
                     connections += 1
-                if asking:
-                    # ASKING and the original GET go out in one write on
-                    # this same connection, exactly as required.
-                    asking = False
-                    ask_reply, reply = conn.commands(
-                        ("ASKING",), ("GET", key)
+                try:
+                    if asking:
+                        # ASKING and the original GET go out in one write on
+                        # this same connection, exactly as required.
+                        asking = False
+                        ask_reply, reply = conn.commands(
+                            ("ASKING",), ("GET", key)
+                        )
+                        hops.append(f"ASKING {host}:{port}")
+                        if isinstance(ask_reply, RespError):
+                            raise NodeError(f"ASKING rejected: {ask_reply.message}")
+                    else:
+                        reply = conn.command("GET", key)
+                except (OSError, ProtocolError):
+                    # A live-then-dead socket (reset/RST) mid-read is the same
+                    # relocation symptom. Close it, re-discover and retry the
+                    # whole GET while the deadline allows.
+                    conn.close()
+                    conn = None
+                    new_addr = self.rediscover_node(owner, (host, port), deadline)
+                    hops.append(
+                        f"REDISCOVER {host}:{port} -> {new_addr[0]}:{new_addr[1]}"
                     )
-                    hops.append(f"ASKING {host}:{port}")
-                    if isinstance(ask_reply, RespError):
-                        raise NodeError(f"ASKING rejected: {ask_reply.message}")
-                else:
-                    reply = conn.command("GET", key)
+                    host, port = new_addr
+                    continue
                 if not isinstance(reply, RespError):
                     return self._finish(key, slot, reply, hops, connections, host, port)
+
+                # A freshly relocated node answers for a short window while its
+                # cluster bus re-handshakes: CLUSTERDOWN / TRYAGAIN / LOADING.
+                # The address is already correct, so retry on the same
+                # connection inside the remaining budget instead of failing.
+                if _is_transient_cluster_error(reply.message) and time.monotonic() < deadline:
+                    time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+                    continue
 
                 redirect = _parse_redirect(reply.message)
                 if redirect is None:
                     raise NodeError(f"unexpected error reply: {reply.message}")
                 kind, new_slot, new_host, new_port = redirect
                 hops.append(f"{kind} {host}:{port}")
+                if len(hops) > max_redirects:
+                    raise NodeError(
+                        f"too many redirects reading {key!r}: {hops[-1]}"
+                    )
+                target_key = (kind, new_host, new_port)
+                if kind == "MOVED" and target_key in seen_targets:
+                    raise NodeError(
+                        f"redirect loop for slot {slot}: {reply.message}"
+                    )
+                seen_targets.add(target_key)
 
                 if kind == "MOVED":
                     # Ownership changed for good: update the map and reconnect.
@@ -248,3 +495,13 @@ def _parse_redirect(message: str) -> tuple[str, int, str, int] | None:
         return parts[0], slot, host, int(port)
     except ValueError:
         return None
+
+
+# Replies that mean "the topology/address is right, but the node cannot serve
+# this instant". They warrant a bounded in-deadline retry, not a hard failure.
+_TRANSIENT_ERROR_PREFIXES = ("CLUSTERDOWN", "TRYAGAIN", "LOADING", "MASTERDOWN")
+
+
+def _is_transient_cluster_error(message: str) -> bool:
+    head = message.lstrip("-").split(" ", 1)[0].upper()
+    return head in _TRANSIENT_ERROR_PREFIXES

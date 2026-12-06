@@ -67,7 +67,7 @@ function hopsCell(hops, servedBy) {
   for (const hop of hops) {
     const kind = hop.split(" ")[0];
     const tag = document.createElement("span");
-    tag.className = "hop " + (kind === "ASK" || kind === "ASKING" || kind === "MOVED" ? kind : "direct");
+    tag.className = "hop " + (kind === "ASK" || kind === "ASKING" || kind === "MOVED" || kind === "REDISCOVER" ? kind : "direct");
     tag.textContent = hop;
     wrap.appendChild(tag);
   }

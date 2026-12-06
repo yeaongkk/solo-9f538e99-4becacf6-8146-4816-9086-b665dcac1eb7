@@ -32,6 +32,44 @@ services:
       timeout: 2s
       retries: 30
 
+  # Relocation twin of redis-1. It mounts the *same* data volume, so the
+  # cluster node id (stored in nodes.conf) is unchanged while the service
+  # address changes from redis-1:6379 to redis-1b:6379. Started only by
+  # scripts/relocate-node1.sh; never runs together with redis-1.
+  redis-1b:
+    image: redis:8.12.1-alpine
+    profiles: ["relocate"]
+    command:
+      - redis-server
+      - --port
+      - "6379"
+      - --cluster-enabled
+      - "yes"
+      - --cluster-config-file
+      - nodes.conf
+      - --cluster-node-timeout
+      - "5000"
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+      - --protected-mode
+      - "no"
+      - --cluster-bus-port-protected-mode
+      - "no"
+      - --dir
+      - /data
+    ports:
+      - "7004:6379"
+      - "17004:16379"
+    volumes:
+      - redis1:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "6379", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
   redis-2:
     image: redis:8.12.1-alpine
     command:
@@ -125,6 +163,14 @@ services:
       READ_TIMEOUT_MS: "1500"
       CONNECT_TIMEOUT_MS: "1500"
       MAX_BATCH_KEYS: "64"
+      # Re-discovery tuning. The 1s injected delay makes the slow-lookup
+      # scenario reproducible from the UI: reads with a budget under 1s time
+      # out at their own deadline while longer-budget reads wait for the shared
+      # lookup and then read from the new address. Set REDISCOVER_DELAY_MS=0
+      # for instant re-discovery.
+      REDISCOVER_DELAY_MS: "1000"
+      REDISCOVER_TOTAL_TIMEOUT_MS: "4000"
+      REDISCOVER_NODE_TIMEOUT_MS: "500"
     ports:
       - "8080:8080"
     healthcheck:

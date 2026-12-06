@@ -36,6 +36,11 @@ class Config:
     read_timeout_s: float
     connect_timeout_s: float
     max_batch: int
+    # Re-discovery of a master that changed address (same node id, new
+    # host:port) after its old address refuses connections.
+    rediscover_delay_s: float = 0.0
+    rediscover_total_timeout_s: float = 4.0
+    rediscover_node_timeout_s: float = 0.5
 
     def addresses(self) -> list[tuple[str, int]]:
         return list(self.nodes.values())
@@ -71,4 +76,14 @@ def load_config() -> Config:
         read_timeout_s=float(os.environ.get("READ_TIMEOUT_MS", "1500")) / 1000.0,
         connect_timeout_s=float(os.environ.get("CONNECT_TIMEOUT_MS", "1500")) / 1000.0,
         max_batch=int(os.environ.get("MAX_BATCH_KEYS", "64")),
+        # Test/demo knobs: REDISCOVER_DELAY_MS injects a fixed wait inside the
+        # shared address re-discovery so short vs long read deadlines can be
+        # exercised deterministically; 0 disables the wait.
+        rediscover_delay_s=float(os.environ.get("REDISCOVER_DELAY_MS", "0")) / 1000.0,
+        rediscover_total_timeout_s=float(
+            os.environ.get("REDISCOVER_TOTAL_TIMEOUT_MS", "4000")
+        ) / 1000.0,
+        rediscover_node_timeout_s=float(
+            os.environ.get("REDISCOVER_NODE_TIMEOUT_MS", "500")
+        ) / 1000.0,
     )
